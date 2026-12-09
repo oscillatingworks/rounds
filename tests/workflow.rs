@@ -253,6 +253,122 @@ fn checks_slots_go_to_the_waiting_runs_in_the_order_they_asked() {
     assert_eq!(names[2..], ["w1", "w2", "w3"], "{text}");
 }
 
+/// The kit's checks log in /tmp, the fallback for a caller that cannot write the kit.
+fn tmp_checks_log(env: &Env) -> std::path::PathBuf {
+    let kit = env.project.join(".review").canonicalize().unwrap();
+    let hash = kit
+        .to_string_lossy()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    std::path::PathBuf::from(format!("/tmp/rounds-checks-{hash:016x}.log"))
+}
+
+#[test]
+fn a_checks_run_adds_one_line_to_the_checks_log() {
+    let env = Env::new();
+    env.config(|c| c["checks"] = json!(["echo one", "exit 4"]));
+    let out = env.run(&["checks"]);
+    assert_eq!(out.code, 4, "{}", out.text);
+    let text = std::fs::read_to_string(env.project.join(".review").join("checks.log")).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    let record: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(record["exit"], 4, "{text}");
+    assert_eq!(record["command"], "echo one && exit 4", "{text}");
+    assert_eq!(record["cwd"], env.project.to_str().unwrap(), "{text}");
+    assert!(record["waited_s"].is_number(), "{text}");
+    assert!(record["ran_s"].is_number(), "{text}");
+    let asked = record["asked"].as_str().unwrap();
+    assert!(asked.len() == 20 && asked.ends_with('Z'), "{text}");
+}
+
+#[test]
+fn a_checks_run_that_cannot_write_the_kit_logs_in_tmp() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let kit = env.project.join(".review");
+    let tmp_log = tmp_checks_log(&env);
+    let _ = std::fs::remove_file(&tmp_log);
+    std::fs::set_permissions(&kit, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = env.run(&["checks", "--", "true"]);
+    std::fs::set_permissions(&kit, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let text = std::fs::read_to_string(&tmp_log).unwrap_or_default();
+    let _ = std::fs::remove_file(&tmp_log);
+    assert_eq!(out.code, 0, "{}", out.text);
+    assert!(!out.text.contains("warning"), "{}", out.text);
+    assert!(!kit.join("checks.log").exists());
+    assert_eq!(text.lines().count(), 1, "{text}");
+}
+
+#[test]
+fn checks_stats_sums_up_the_runs_per_folder() {
+    let env = Env::new();
+    let sub = env.project.join("HumanScale-qa");
+    std::fs::create_dir_all(&sub).unwrap();
+    for command in ["true", "exit 2"] {
+        let out = env.run_with(&["checks", "--", "sh", "-c", command], None, &[], &sub);
+        assert!(out.text.contains("checks lock"), "{}", out.text);
+    }
+    // An old run is outside the default 7 days, and a line in both logs counts once.
+    let kit_log = env.project.join(".review").join("checks.log");
+    let old = r#"{"asked":"2020-01-01T00:00:00Z","waited_s":1,"ran_s":1,"exit":0,"cwd":"/x/old","command":"x"}"#;
+    let shared = format!(
+        r#"{{"asked":"{}","waited_s":60,"ran_s":600,"exit":0,"cwd":"/x/other","command":"x"}}"#,
+        "2999-01-01T00:00:00Z"
+    );
+    let mut text = std::fs::read_to_string(&kit_log).unwrap();
+    text += &format!("{old}\n{shared}\n");
+    std::fs::write(&kit_log, text).unwrap();
+    let tmp_log = tmp_checks_log(&env);
+    std::fs::write(&tmp_log, format!("{shared}\n")).unwrap();
+    let out = env.run(&["checks", "stats"]);
+    let _ = std::fs::remove_file(&tmp_log);
+    assert_eq!(out.code, 0, "{}", out.text);
+    let row = |name: &str| {
+        out.text
+            .lines()
+            .find(|l| l.starts_with(name))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>())
+            .unwrap_or_else(|| panic!("no {name} row: {}", out.text))
+    };
+    let qa = row("HumanScale-qa");
+    assert_eq!((qa[1], qa[5]), ("2", "1"), "{}", out.text);
+    assert_eq!(row("other"), ["other", "1", "1m", "10m", "10m", "0"]);
+    assert_eq!(row("total")[1], "3", "{}", out.text);
+    assert!(!out.text.contains("\nold "), "{}", out.text);
+    let out = env.run(&["checks", "stats", "--days", "100000"]);
+    assert!(out.text.contains("\nold "), "{}", out.text);
+}
+
+#[test]
+fn checks_stats_and_help_do_not_wait_for_the_lock() {
+    let env = Env::new();
+    std::thread::scope(|scope| {
+        let holder = scope.spawn(|| env.run(&["checks", "--", "sleep", "3"]));
+        std::thread::sleep(Duration::from_millis(700));
+        for args in [
+            &["checks", "stats"][..],
+            &["checks", "--help"],
+            &["checks", "-h"],
+        ] {
+            let started = Instant::now();
+            let out = env.run(args);
+            assert_eq!(out.code, 0, "{}", out.text);
+            assert!(!out.text.contains("checks lock"), "{}", out.text);
+            assert!(
+                started.elapsed() < Duration::from_millis(1500),
+                "{args:?} waited for the lock"
+            );
+        }
+        assert!(!holder.is_finished(), "the lock was not held");
+        assert_eq!(holder.join().unwrap().code, 0);
+    });
+    let out = env.run(&["checks", "--help"]);
+    assert!(out.text.contains("review checks stats"), "{}", out.text);
+}
+
 #[test]
 fn a_new_reviewer_on_a_thread_with_earlier_rounds_is_told_to_read_them() {
     let env = Env::new();

@@ -40,6 +40,7 @@ one Codex session per review thread, through files in the project.
   review show <thread>                                       the whole thread, rounds in order
   review open <thread>                                       the thread's folder and its newest file
   review checks [-- command...]                              the checks (or a command), one run at a time
+  review checks stats [--days N]                             how long the runs waited and ran, per folder
   review doctor                                              check the setup, the launcher and the sandbox
   review selftest [--timeout S]                              run one real review round end to end
 
@@ -988,11 +989,69 @@ fn new_checks_ticket(queue: &Path) -> (std::fs::File, String) {
     (held, name)
 }
 
+const CHECKS_USAGE: &str = "\
+review checks [-- command...]     the configured checks (or the command), one run at a time
+review checks stats [--days N]    the runs of the last N days (default 7) per working folder";
+
+/// The base name of the kit's checks files in /tmp: the lock, its queue and the fallback log. The
+/// kit's real path names them, so every caller shares them, however it reached the kit (a
+/// worktree can reach it as `<project>/.git/../.review`).
+fn checks_base(ctx: &Ctx) -> String {
+    format!(
+        "rounds-checks-{:016x}",
+        crate::util::fnv1a(&real(&ctx.kit).to_string_lossy())
+    )
+}
+
+/// The checks logs: the kit's own (it lasts) and the one in /tmp, for a caller that cannot write
+/// the kit (a sandboxed reviewer).
+fn checks_logs(ctx: &Ctx) -> [PathBuf; 2] {
+    [
+        real(&ctx.kit).join("checks.log"),
+        PathBuf::from("/tmp").join(format!("{}.log", checks_base(ctx))),
+    ]
+}
+
+/// Appends one run's line to the first checks log that takes it, in one write, so the lines of
+/// parallel runs do not mix. A failure prints one warning and changes nothing else.
+fn log_checks_run(ctx: &Ctx, record: &Value) {
+    let line = format!("{record}\n");
+    let wrote = checks_logs(ctx).iter().any(|path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(line.as_bytes()))
+            .is_ok()
+    });
+    if !wrote {
+        eprintln!("review: warning: cannot write the checks log");
+    }
+}
+
+/// Seconds to one decimal.
+fn tenths(d: Duration) -> f64 {
+    (d.as_secs_f64() * 10.0).round() / 10.0
+}
+
 /// `review checks [-- command...]`: the configured checks (or the given command) under the kit's
 /// checks lock, so reviewers and writers do not run too many heavy checks at the same time. The
 /// lock has `checks_slots` slots (default 1), each a file in /tmp, which both sandboxes can write.
+/// Each run adds a line to the checks log; `review checks stats` sums them up.
 fn checks(ctx: &Ctx, words: Vec<String>) {
     let split = words.iter().position(|w| w == "--");
+    // The words before `--` are ignored, except a first word that asks for help or the stats.
+    match words[..split.unwrap_or(words.len())]
+        .first()
+        .map(String::as_str)
+    {
+        Some("--help" | "-h" | "help") => {
+            println!("{CHECKS_USAGE}");
+            return;
+        }
+        Some("stats") => return checks_stats(ctx, words[1..].to_vec()),
+        _ => {}
+    }
     let commands: Vec<String> = match split {
         Some(i) => vec![crate::util::shell_join(&words[i + 1..])],
         None => ctx.config.strings("/checks"),
@@ -1000,19 +1059,16 @@ fn checks(ctx: &Ctx, words: Vec<String>) {
     if commands.is_empty() || commands[0].is_empty() {
         die("review: no checks in .review/config.json; give a command: review checks -- <command>");
     }
-    // The kit's real path names the lock, so every caller shares it, however it reached the kit
-    // (a worktree can reach it as `<project>/.git/../.review`).
-    let kit = real(&ctx.kit);
-    let base = format!(
-        "rounds-checks-{:016x}",
-        crate::util::fnv1a(&kit.to_string_lossy())
-    );
+    let asked_at = now_iso();
     let asked = Instant::now();
-    let lock = take_checks_slot(&PathBuf::from("/tmp"), &base, ctx.config.checks_slots());
-    println!(
-        "checks lock: waited {}",
-        crate::util::duration(asked.elapsed())
+    let lock = take_checks_slot(
+        &PathBuf::from("/tmp"),
+        &checks_base(ctx),
+        ctx.config.checks_slots(),
     );
+    let waited = asked.elapsed();
+    println!("checks lock: waited {}", crate::util::duration(waited));
+    let holding = Instant::now();
     let mut first_failure = 0;
     for command in &commands {
         println!("$ {command}");
@@ -1033,8 +1089,106 @@ fn checks(ctx: &Ctx, words: Vec<String>) {
             first_failure = code;
         }
     }
+    let ran = holding.elapsed();
     drop(lock);
+    let command: String = commands.join(" && ").chars().take(300).collect();
+    let cwd = std::env::current_dir()
+        .map(|d| d.display().to_string())
+        .unwrap_or_default();
+    log_checks_run(
+        ctx,
+        &json!({
+            "asked": asked_at,
+            "waited_s": tenths(waited),
+            "ran_s": tenths(ran),
+            "exit": first_failure,
+            "cwd": cwd,
+            "command": command,
+        }),
+    );
     std::process::exit(first_failure);
+}
+
+/// `review checks stats [--days N]`: the logged runs of the last N days, per working folder (its
+/// last path part). It reads the logs only: no lock, no checks.
+fn checks_stats(ctx: &Ctx, words: Vec<String>) {
+    let args = Args::parse(words, &["days"], &[], CHECKS_USAGE);
+    let days: u64 = args.value("days").map_or(7, |v| {
+        v.parse()
+            .unwrap_or_else(|_| die(format!("--days takes a number of days\n{CHECKS_USAGE}")))
+    });
+    let since = crate::util::iso(
+        std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(days.saturating_mul(86_400)))
+            .unwrap_or(std::time::UNIX_EPOCH),
+    );
+    // A line in both logs is one run.
+    let mut seen = std::collections::HashSet::new();
+    // folder -> (runs, total wait, total run, max run, failures)
+    let mut rows: std::collections::BTreeMap<String, (u64, f64, f64, f64, u64)> =
+        std::collections::BTreeMap::new();
+    for path in checks_logs(ctx) {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        for line in text.lines() {
+            if !seen.insert(line.to_string()) {
+                continue;
+            }
+            let Ok(record) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if record["asked"].as_str().is_none_or(|t| t < since.as_str()) {
+                continue;
+            }
+            let folder = Path::new(record["cwd"].as_str().unwrap_or(""))
+                .file_name()
+                .map_or("?".to_string(), |n| n.to_string_lossy().to_string());
+            let row = rows.entry(folder).or_default();
+            let ran = record["ran_s"].as_f64().unwrap_or(0.0);
+            row.0 += 1;
+            row.1 += record["waited_s"].as_f64().unwrap_or(0.0);
+            row.2 += ran;
+            row.3 = row.3.max(ran);
+            row.4 += u64::from(record["exit"].as_i64().unwrap_or(0) != 0);
+        }
+    }
+    if rows.is_empty() {
+        println!("no checks runs in the last {days} days");
+        return;
+    }
+    let mut total = (0, 0.0, 0.0, 0.0_f64, 0);
+    for row in rows.values() {
+        total = (
+            total.0 + row.0,
+            total.1 + row.1,
+            total.2 + row.2,
+            total.3.max(row.3),
+            total.4 + row.4,
+        );
+    }
+    let mut sorted: Vec<_> = rows.into_iter().collect();
+    sorted.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+    sorted.push(("total".to_string(), total));
+    let secs = |s: f64| crate::util::duration(Duration::from_secs_f64(s.max(0.0)));
+    let width = sorted
+        .iter()
+        .map(|(f, _)| f.len())
+        .max()
+        .unwrap_or(0)
+        .max(6);
+    println!("checks runs in the last {days} days");
+    println!(
+        "{:<width$}  {:>5}  {:>8}  {:>8}  {:>8}  {:>6}",
+        "folder", "runs", "avg wait", "avg run", "max run", "failed"
+    );
+    for (folder, (runs, wait, ran, max, failed)) in &sorted {
+        let n = (*runs).max(1) as f64;
+        println!(
+            "{folder:<width$}  {runs:>5}  {:>8}  {:>8}  {:>8}  {failed:>6}",
+            secs(wait / n),
+            secs(ran / n),
+            secs(*max)
+        );
+    }
 }
 
 fn show(ctx: &Ctx, words: Vec<String>) {

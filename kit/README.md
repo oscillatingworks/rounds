@@ -51,6 +51,12 @@ the full checks run one at a time. `checks_slots` in `config.json` (default 1) l
 work at the same time, on a machine with the cores and the memory for them. Waiting runs get the
 lock in the order they asked for it.
 
+Each run adds one JSON line to `checks.log` in the kit (or to `/tmp/rounds-checks-<hash>.log` when
+the sandbox cannot write the kit): when it asked, how long it waited and ran, its exit code, its
+working folder and its commands. `review checks stats [--days N]` reads both logs, without the lock,
+and prints a table per working folder (the last part of its path) for the last N days (default 7):
+runs, average wait, average run, longest run, failures.
+
 ## Where the reviewer runs
 
 `launcher` in `config.json` picks it; `auto` takes the first that fits:
@@ -236,6 +242,7 @@ space, from `herdr-app ls`), `ROUNDS_SANDBOX` (another bwrap or sandbox-exec), `
     review show <thread>                                      one thread, rounds in order
     review open <thread>                                      its folder and newest file
     review checks [-- command...]                             the checks, one run at a time
+    review checks stats [--days N]                            how long they waited and ran
     review doctor                                             check the setup and the sandbox
     review selftest                                           one real round, end to end
     review uninstall [--purge]                                remove the kit (the threads stay unless --purge)

@@ -48,7 +48,10 @@ brings in the next round. The protocol is in [kit/README.md](kit/README.md).
 - **Checks, one run at a time.** `review checks` runs the configured `checks` (or
   `review checks -- <command>`) under one lock for the whole kit, a file in /tmp that both
   sandboxes can write. With several reviewers and writers at work, heavy test suites do not run at
-  the same time; the output says how long the run waited.
+  the same time; the output says how long the run waited. Each run adds a line to
+  `.review/checks.log` (or a log in /tmp when the sandbox cannot write the kit);
+  `review checks stats [--days N]` sums them up per working folder: runs, average wait, average
+  run, longest run, failures.
 - **Finding the threads.** `review status` lists every thread, newest activity first, with the time
   of that activity, its age, and the review time (each round from request to response). A laptop
   suspend does not count when a wait was running at the time: the waits note each suspend in a
