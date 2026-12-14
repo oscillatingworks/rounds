@@ -284,11 +284,17 @@ pub fn profile_args(profile: &str) -> Vec<String> {
 fn codex_sandbox_args(ctx: &Ctx, id: &str, dir: &Path) -> Vec<String> {
     let mut args = profile_args(&permission_profile(ctx, id, &ctx.thread_dir(id)));
     args.push("-c".into());
-    args.push(format!(
-        r#"projects.{}.trust_level="trusted""#,
-        toml_string(&dir.to_string_lossy())
-    ));
+    args.push(trust_arg(dir));
     args
+}
+
+/// The folder's trust as an inline table: Codex splits a dotted `-c` key on every dot before it
+/// reads TOML, so `projects."<path>".trust_level` breaks on a path with a dot (`~/.herdr/...`).
+fn trust_arg(dir: &Path) -> String {
+    format!(
+        r#"projects={{{}={{trust_level="trusted"}}}}"#,
+        toml_string(&dir.to_string_lossy())
+    )
 }
 
 pub fn expand_home(path: &str) -> PathBuf {
@@ -569,6 +575,17 @@ mod tests {
             .unwrap();
         assert_eq!(selected, defined);
         assert_eq!(defined, PROFILE);
+    }
+
+    #[test]
+    fn the_trust_key_has_no_dot_outside_the_path() {
+        let arg = trust_arg(Path::new("/home/me/.herdr/worktrees/app/feature.x"));
+        let (key, value) = arg.split_once('=').unwrap();
+        assert_eq!(key, "projects");
+        assert_eq!(
+            value,
+            r#"{"/home/me/.herdr/worktrees/app/feature.x"={trust_level="trusted"}}"#
+        );
     }
 
     #[test]
